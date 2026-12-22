@@ -33,4 +33,99 @@ describe "Arrow Numeric Cast Kernels" do
       src.release
     end
   end
+
+  it "enforces exact float-to-integer bounds for Int64/UInt64 and truncation for narrower ints" do
+    with_checked_pool do |pool|
+      # 2^63 rounds up from Int64::MAX.to_f64 -> must NOT raise uncaught OverflowError!
+      f64_i64 = Arrow::Float64Array.from_values([
+        -9223372036854775808.0, # Int64::MIN (valid!)
+        9223372036854775808.0,  # 2^63 (overflow!)
+        9223372036854774784.0,  # largest Float64 < 2^63 (valid!)
+      ], pool: pool)
+      expect_raises(Arrow::CastError) { K.cast_numeric(f64_i64, Int64, pool: pool, strict: true) }
+      ns_i64 = K.cast_numeric(f64_i64, Int64, pool: pool, strict: false)
+      ns_i64.to_a.should eq([Int64::MIN, nil, 9223372036854774784_i64])
+      ns_i64.release
+      f64_i64.release
+
+      # 2^64 rounds up from UInt64::MAX.to_f64
+      f64_u64 = Arrow::Float64Array.from_values([
+        0.0,
+        18446744073709551616.0, # 2^64 (overflow!)
+        18446744073709549568.0, # largest Float64 < 2^64 (valid!)
+        -1.0,                   # negative (overflow!)
+      ], pool: pool)
+      expect_raises(Arrow::CastError) { K.cast_numeric(f64_u64, UInt64, pool: pool, strict: true) }
+      ns_u64 = K.cast_numeric(f64_u64, UInt64, pool: pool, strict: false)
+      ns_u64.to_a.should eq([0_u64, nil, 18446744073709549568_u64, nil])
+      ns_u64.release
+      f64_u64.release
+
+      # Float32 exact upper bounds for Int64 / UInt64
+      f32_edge = Arrow::Float32Array.from_values([9223372036854775808.0_f32, 18446744073709551616.0_f32], pool: pool)
+      ns_f32_i64 = K.cast_numeric(f32_edge, Int64, pool: pool, strict: false)
+      ns_f32_i64.to_a.should eq([nil, nil])
+      ns_f32_i64.release
+      ns_f32_u64 = K.cast_numeric(f32_edge, UInt64, pool: pool, strict: false)
+      ns_f32_u64.to_a.should eq([9223372036854775808_u64, nil])
+      ns_f32_u64.release
+      f32_edge.release
+
+      # Narrower int truncation: 127.9 -> 127, -128.9 -> -128, 128.0 -> nil, -129.0 -> nil
+      f64_i8 = Arrow::Float64Array.from_values([127.9, -128.9, 128.0, -129.0], pool: pool)
+      ns_i8 = K.cast_numeric(f64_i8, Int8, pool: pool, strict: false)
+      ns_i8.to_a.should eq([127_i8, -128_i8, nil, nil])
+      ns_i8.release
+      f64_i8.release
+    end
+  end
+
+  it "detects Float64 -> Float32 finite-to-Inf overflow and supports all widening and signed/unsigned paths" do
+    with_checked_pool do |pool|
+      f64 = Arrow::Float64Array.from_nullable([1.5, 1e300, Float64::INFINITY, -Float64::INFINITY, Float64::NAN, nil], pool: pool)
+      expect_raises(Arrow::CastError) { K.cast_numeric(f64, Float32, pool: pool, strict: true) }
+      ns_f32 = K.cast_numeric(f64, Float32, pool: pool, strict: false)
+      ns_f32[0].should eq(1.5_f32)
+      ns_f32[1].should be_nil
+      ns_f32[2].should eq(Float32::INFINITY)
+      ns_f32[3].should eq(-Float32::INFINITY)
+      ns_f32[4].not_nil!.nan?.should be_true
+      ns_f32[5].should be_nil
+      ns_f32.release
+      f64.release
+
+      # Lossless widening fast paths
+      u8 = Arrow::UInt8Array.from_values([0_u8, 255_u8], pool: pool)
+      i16 = K.cast_numeric(u8, Int16, pool: pool)
+      i16.to_a.should eq([0_i16, 255_i16])
+      i16.release
+      u16 = K.cast_numeric(u8, UInt16, pool: pool)
+      u16.to_a.should eq([0_u16, 255_u16])
+      u16.release
+      u32 = K.cast_numeric(u8, UInt32, pool: pool)
+      u32.to_a.should eq([0_u32, 255_u32])
+      u32.release
+      u8.release
+
+      i64 = Arrow::Int64Array.from_values([-42_i64, 1_000_000_i64], pool: pool)
+      f32_w = K.cast_numeric(i64, Float32, pool: pool)
+      f32_w.to_a.should eq([-42.0_f32, 1_000_000.0_f32])
+      f32_w.release
+
+      # Signed -> Unsigned & Unsigned -> Signed direct range checks
+      expect_raises(Arrow::CastError) { K.cast_numeric(i64, UInt64, pool: pool, strict: true) }
+      u64_ns = K.cast_numeric(i64, UInt64, pool: pool, strict: false)
+      u64_ns.to_a.should eq([nil, 1_000_000_u64])
+      u64_ns.release
+      i64.release
+
+      # Strict non-null narrowing keeps validity == nil
+      ok_i64 = Arrow::Int64Array.from_values([1_i64, -128_i64, 127_i64], pool: pool)
+      ok_i8 = K.cast_numeric(ok_i64, Int8, pool: pool, strict: true)
+      ok_i8.validity.should be_nil
+      ok_i8.to_a.should eq([1_i8, -128_i8, 127_i8])
+      ok_i8.release
+      ok_i64.release
+    end
+  end
 end
