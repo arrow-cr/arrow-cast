@@ -58,73 +58,175 @@ module Arrow
         {% else %}
           # Potentially lossy narrowing / float->int / float64->float32 / signed<->unsigned cast
           if strict
-            # Strict mode never introduces new nulls: skip ValidityBitmapBuilder completely
-            if src_valid
-              i = 0
-              while i < len
-                if src_valid.valid?(i)
-                  val = src_ptr[i]
-                  converted = try_convert_numeric(val, T)
-                  if converted.nil?
-                    raise CastError.new("Cannot cast #{S} value #{val} to #{T} at row #{i}")
+            # Strict mode never introduces new nulls: branchless SIMD-friendly loop + cold error check
+            bad = 0_u32
+            if src_valid && source.null_count > 0
+              full_words = len >> 6
+              rem = len & 63
+              v_buf = src_valid.buffer
+              v_ptr = v_buf.data_ptr
+              v_len = v_buf.byte_length
+              v_off = src_valid.bit_offset.to_i64
+              aligned_v = v_off == 0_i64 && v_len >= full_words.to_i64 * 8_i64 && (v_ptr.address & 7_u64) == 0_u64
+              v_words = aligned_v ? v_buf.as_ptr(UInt64) : Pointer(UInt64).null
+
+              full_words.times do |w|
+                word = aligned_v ? v_words[w] : ValidityBitmap.read_word_at(v_ptr, v_len, v_off + (w.to_i64 << 6))
+                base = w << 6
+                if word == 0_u64
+                  AlignedLibC.memset((out_ptr + base).as(Void*), 0, (64_i64 * sizeof(T).to_i64).to_u64)
+                elsif word == UInt64::MAX
+                  64.times do |bit|
+                    idx = base + bit
+                    val = src_ptr[idx]
+                    ok = numeric_in_range?(val, T)
+                    bad |= ok ? 0_u32 : 1_u32
+                    out_ptr[idx] = ok ? unchecked_convert_numeric(val, T) : T.zero
                   end
-                  out_ptr[i] = converted
                 else
-                  out_ptr[i] = T.zero
+                  64.times do |bit|
+                    idx = base + bit
+                    is_v = ((word >> bit) & 1_u64) != 0_u64
+                    val = src_ptr[idx]
+                    ok = numeric_in_range?(val, T)
+                    bad |= (is_v && !ok) ? 1_u32 : 0_u32
+                    out_ptr[idx] = (is_v && ok) ? unchecked_convert_numeric(val, T) : T.zero
+                  end
                 end
-                i += 1
+              end
+              if rem > 0
+                base = full_words << 6
+                word = ValidityBitmap.read_word_at(v_ptr, v_len, v_off + base.to_i64) & ((1_u64 << rem) - 1_u64)
+                rem.times do |bit|
+                  idx = base + bit
+                  is_v = ((word >> bit) & 1_u64) != 0_u64
+                  val = src_ptr[idx]
+                  ok = numeric_in_range?(val, T)
+                  bad |= (is_v && !ok) ? 1_u32 : 0_u32
+                  out_ptr[idx] = (is_v && ok) ? unchecked_convert_numeric(val, T) : T.zero
+                end
+              end
+              if bad != 0_u32
+                len.times do |i|
+                  if src_valid.valid?(i) && !numeric_in_range?(src_ptr[i], T)
+                    raise CastError.new("Cannot cast #{S} value #{src_ptr[i]} to #{T} at row #{i}")
+                  end
+                end
               end
               out_valid = src_valid.retain
             else
               i = 0
               while i < len
                 val = src_ptr[i]
-                converted = try_convert_numeric(val, T)
-                if converted.nil?
-                  raise CastError.new("Cannot cast #{S} value #{val} to #{T} at row #{i}")
-                end
-                out_ptr[i] = converted
+                ok = numeric_in_range?(val, T)
+                bad |= ok ? 0_u32 : 1_u32
+                out_ptr[i] = ok ? unchecked_convert_numeric(val, T) : T.zero
                 i += 1
               end
+              if bad != 0_u32
+                len.times do |j|
+                  unless numeric_in_range?(src_ptr[j], T)
+                    raise CastError.new("Cannot cast #{S} value #{src_ptr[j]} to #{T} at row #{j}")
+                  end
+                end
+              end
+              out_valid = src_valid.try(&.retain)
             end
             return PrimitiveArray(T).new(out_buf, len, out_valid)
           else
-            vb = ValidityBitmapBuilder.new(len, pool: pool)
-            if src_valid
-              i = 0
-              while i < len
-                if src_valid.null?(i)
-                  out_ptr[i] = T.zero
-                  vb.append(false)
-                else
-                  val = src_ptr[i]
-                  converted = try_convert_numeric(val, T)
-                  if converted.nil?
-                    out_ptr[i] = T.zero
-                    vb.append(false)
+            # Non-strict mode: word-wise 64-bit validity packing, releases bitmap if all valid
+            words = ValidityBitmap.words_for_bits(len)
+            valid_buf = AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
+            begin
+              valid_words = valid_buf.as_ptr(UInt64)
+              full_words = len >> 6
+              rem = len & 63
+              all_valid_acc = UInt64::MAX
+
+              if src_valid && source.null_count > 0
+                v_buf = src_valid.buffer
+                v_ptr = v_buf.data_ptr
+                v_len = v_buf.byte_length
+                v_off = src_valid.bit_offset.to_i64
+                aligned_v = v_off == 0_i64 && v_len >= full_words.to_i64 * 8_i64 && (v_ptr.address & 7_u64) == 0_u64
+                v_words = aligned_v ? v_buf.as_ptr(UInt64) : Pointer(UInt64).null
+
+                full_words.times do |w|
+                  sw = aligned_v ? v_words[w] : ValidityBitmap.read_word_at(v_ptr, v_len, v_off + (w.to_i64 << 6))
+                  base = w << 6
+                  if sw == 0_u64
+                    AlignedLibC.memset((out_ptr + base).as(Void*), 0, (64_i64 * sizeof(T).to_i64).to_u64)
+                    valid_words[w] = 0_u64
+                    all_valid_acc = 0_u64
                   else
-                    out_ptr[i] = converted
-                    vb.append(true)
+                    ov = 0_u64
+                    64.times do |bit|
+                      idx = base + bit
+                      val = src_ptr[idx]
+                      ok = numeric_in_range?(val, T)
+                      good = (((sw >> bit) & 1_u64) != 0_u64) && ok
+                      out_ptr[idx] = good ? unchecked_convert_numeric(val, T) : T.zero
+                      ov |= (good ? 1_u64 : 0_u64) << bit
+                    end
+                    valid_words[w] = ov
+                    all_valid_acc &= ov
                   end
                 end
-                i += 1
-              end
-            else
-              i = 0
-              while i < len
-                val = src_ptr[i]
-                converted = try_convert_numeric(val, T)
-                if converted.nil?
-                  out_ptr[i] = T.zero
-                  vb.append(false)
-                else
-                  out_ptr[i] = converted
-                  vb.append(true)
+                if rem > 0
+                  base = full_words << 6
+                  sw = ValidityBitmap.read_word_at(v_ptr, v_len, v_off + base.to_i64) & ((1_u64 << rem) - 1_u64)
+                  ov = 0_u64
+                  rem.times do |bit|
+                    idx = base + bit
+                    val = src_ptr[idx]
+                    ok = numeric_in_range?(val, T)
+                    good = (((sw >> bit) & 1_u64) != 0_u64) && ok
+                    out_ptr[idx] = good ? unchecked_convert_numeric(val, T) : T.zero
+                    ov |= (good ? 1_u64 : 0_u64) << bit
+                  end
+                  valid_words[full_words] = ov
+                  tail_mask = (1_u64 << rem) - 1_u64
+                  all_valid_acc &= (ov | ~tail_mask)
                 end
-                i += 1
+              else
+                full_words.times do |w|
+                  base = w << 6
+                  ov = 0_u64
+                  64.times do |bit|
+                    idx = base + bit
+                    val = src_ptr[idx]
+                    ok = numeric_in_range?(val, T)
+                    out_ptr[idx] = ok ? unchecked_convert_numeric(val, T) : T.zero
+                    ov |= (ok ? 1_u64 : 0_u64) << bit
+                  end
+                  valid_words[w] = ov
+                  all_valid_acc &= ov
+                end
+                if rem > 0
+                  base = full_words << 6
+                  ov = 0_u64
+                  rem.times do |bit|
+                    idx = base + bit
+                    val = src_ptr[idx]
+                    ok = numeric_in_range?(val, T)
+                    out_ptr[idx] = ok ? unchecked_convert_numeric(val, T) : T.zero
+                    ov |= (ok ? 1_u64 : 0_u64) << bit
+                  end
+                  valid_words[full_words] = ov
+                  tail_mask = (1_u64 << rem) - 1_u64
+                  all_valid_acc &= (ov | ~tail_mask)
+                end
               end
+
+              if all_valid_acc == UInt64::MAX
+                valid_buf.release
+              else
+                out_valid = ValidityBitmap.new(valid_buf, 0, len)
+              end
+            rescue ex
+              valid_buf.release if out_valid.nil?
+              raise ex
             end
-            out_valid = vb.finish
             return PrimitiveArray(T).new(out_buf, len, out_valid)
           end
         {% end %}
@@ -134,6 +236,55 @@ module Arrow
         out_buf.release
         raise ex
       end
+    end
+
+    @[AlwaysInline]
+    private def numeric_in_range?(val : S, target : T.class) : Bool forall S, T
+      {% if (S == Float32 || S == Float64) && !(T == Float32 || T == Float64) %}
+        d = val.to_f64
+        {% if T == Int64 %}
+          (d >= -9223372036854775808.0) && (d < 9223372036854775808.0)
+        {% elsif T == UInt64 %}
+          (d > -1.0) && (d < 18446744073709551616.0)
+        {% else %}
+          (d > (T::MIN.to_f64 - 1.0)) && (d < (T::MAX.to_f64 + 1.0))
+        {% end %}
+      {% elsif S == Float64 && T == Float32 %}
+        # Exact IEEE-754 round-to-nearest-even finite->Inf overflow boundary:
+        # [0x47EFFFFF_F0000000, 0x7FF00000_00000000) overflows to +/-Inf.
+        abs_bits = val.unsafe_as(UInt64) & 0x7FFF_FFFF_FFFF_FFFF_u64
+        (abs_bits &- 0x47EF_FFFF_F000_0000_u64) >= (0x7FF0_0000_0000_0000_u64 - 0x47EF_FFFF_F000_0000_u64)
+      {% elsif (S == Int8 || S == Int16 || S == Int32 || S == Int64) && (T == Int8 || T == Int16 || T == Int32 || T == Int64) %}
+        (val >= T::MIN) && (val <= T::MAX)
+      {% elsif (S == UInt8 || S == UInt16 || S == UInt32 || S == UInt64) && (T == UInt8 || T == UInt16 || T == UInt32 || T == UInt64) %}
+        val <= T::MAX
+      {% elsif (S == Int8 || S == Int16 || S == Int32 || S == Int64) && (T == UInt8 || T == UInt16 || T == UInt32 || T == UInt64) %}
+        {% if sizeof(S) > sizeof(T) %}
+          (val >= 0) && (val <= T::MAX)
+        {% else %}
+          val >= 0
+        {% end %}
+      {% elsif (S == UInt8 || S == UInt16 || S == UInt32 || S == UInt64) && (T == Int8 || T == Int16 || T == Int32 || T == Int64) %}
+        val <= T::MAX.to_u64
+      {% else %}
+        !try_convert_numeric(val, T).nil?
+      {% end %}
+    end
+
+    @[AlwaysInline]
+    private def unchecked_convert_numeric(val : S, target : T.class) : T forall S, T
+      {% if (S == Float32 || S == Float64) && (T == UInt8 || T == UInt16 || T == UInt32 || T == UInt64) %}
+        d = val.to_f64
+        T.new!((d >= 0.0 ? d : 0.0).to_u64!)
+      {% elsif (S == Float32 || S == Float64) && T == Int64 %}
+        val.to_f64.to_i64!
+      {% elsif (S == Float32 || S == Float64) && !(T == Float32 || T == Float64) %}
+        T.new!(val.to_f64)
+      {% elsif S == Float64 && T == Float32 %}
+        val.to_f32!
+      {% else %}
+        T.new!(val)
+      {% end %}
     end
 
     @[AlwaysInline]

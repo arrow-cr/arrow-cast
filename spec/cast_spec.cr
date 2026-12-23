@@ -128,4 +128,39 @@ describe "Arrow Numeric Cast Kernels" do
       ok_i64.release
     end
   end
+
+  it "handles multi-word strict/non-strict casts and exact Float64 -> Float32 IEEE overflow boundary" do
+    with_checked_pool do |pool|
+      # Exact IEEE-754 round-to-nearest-even boundary for Float64 -> Float32
+      max_finite = 0x47EF_FFFF_EFFF_FFFF_u64.unsafe_as(Float64)
+      min_overflow = 0x47EF_FFFF_F000_0000_u64.unsafe_as(Float64)
+      boundary = Arrow::Float64Array.from_values([max_finite, -max_finite, min_overflow, -min_overflow, Float64::INFINITY, -Float64::INFINITY, Float64::NAN], pool: pool)
+      expect_raises(Arrow::CastError) { K.cast_numeric(boundary, Float32, pool: pool, strict: true) }
+      ns = K.cast_numeric(boundary, Float32, pool: pool, strict: false)
+      ns[0].should eq(Float32::MAX)
+      ns[1].should eq(-Float32::MAX)
+      ns[2].should be_nil
+      ns[3].should be_nil
+      ns[4].should eq(Float32::INFINITY)
+      ns[5].should eq(-Float32::INFINITY)
+      ns[6].not_nil!.nan?.should be_true
+      ns.release
+      boundary.release
+
+      # Multi-word (> 64) nullable Float64 -> Int64 strict & non-strict
+      n = 200
+      f_vals = Array(Float64?).new(n) { |i| i % 8 == 0 ? nil : (i.to_f64 * 1.5 - 50.0) }
+      f_arr = Arrow::Float64Array.from_nullable(f_vals, pool: pool)
+      strict_i = K.cast_numeric(f_arr, Int64, pool: pool, strict: true)
+      nonstrict_i = K.cast_numeric(f_arr, Int64, pool: pool, strict: false)
+      n.times do |i|
+        exp = f_vals[i].try(&.to_i64)
+        strict_i[i].should eq(exp)
+        nonstrict_i[i].should eq(exp)
+      end
+      nonstrict_i.release
+      strict_i.release
+      f_arr.release
+    end
+  end
 end
