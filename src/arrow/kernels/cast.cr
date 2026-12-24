@@ -1,10 +1,26 @@
 require "arrow-array"
 
 module Arrow
+  # Vectorized strict and non-strict numeric type-casting kernels over
+  # `Arrow::PrimitiveArray` types.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # ints = Arrow::Int32Array.from_values([1, 200, 300], pool: pool)
+  # u8 = Arrow::Kernels.cast_numeric(ints, UInt8, pool: pool, strict: false)
+  # u8.to_a # => [1_u8, 200_u8, nil]
+  # u8.release
+  # ints.release
+  # ```
   module Kernels
     extend self
 
     # Strict/non-strict numeric cast between `PrimitiveArray` types.
+    #
+    # When `strict` is `true` (default), raises `Arrow::CastError` if any
+    # non-null value falls outside the representable range of `target`.
+    # When `strict` is `false`, out-of-range values become `NULL` in the
+    # returned array.
     def cast_numeric(
       source : PrimitiveArray(S),
       target : T.class,
