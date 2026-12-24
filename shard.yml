@@ -1,6 +1,5 @@
 name: arrow-cast
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -11,6 +10,10 @@ dependencies:
   arrow-array:
     github: arrow-cr/arrow-array
     branch: main
+
+homepage: https://github.com/arrow-cr/arrow-cast
+repository: https://github.com/arrow-cr/arrow-cast
+documentation: https://arrow-cr.github.io/arrow-cast
 
 crystal: '>= 1.22.0'
 license: MIT
