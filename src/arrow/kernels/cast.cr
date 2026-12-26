@@ -20,12 +20,34 @@ module Arrow
     # When `strict` is `true` (default), raises `Arrow::CastError` if any
     # non-null value falls outside the representable range of `target`.
     # When `strict` is `false`, out-of-range values become `NULL` in the
-    # returned array.
+    # returned array. Fractions are cut off when the target is an integer.
+    #
+    # Decimals stored in `source` are cast by value; dates, times, timestamps and
+    # durations as their number of days or ticks.
     def cast_numeric(
       source : PrimitiveArray(S),
       target : T.class,
       pool : MemoryPool = MemoryPool.default,
       strict : Bool = true,
+    ) : PrimitiveArray(T) forall S, T
+      {% if T == Int256 %} {% raise "cast_numeric has no decimal target: use cast" %} {% end %}
+      {% if S == Int256 || S == Float16 || T == Float16 %}
+        cast_by_type(source, target, pool, strict)
+      {% else %}
+        source.data_type.decimal? ? cast_by_type(source, target, pool, strict) : cast_plain(source, target, pool, strict)
+      {% end %}
+    end
+
+    private def cast_by_type(source : PrimitiveArray(S), target : T.class, pool : MemoryPool, strict : Bool) : PrimitiveArray(T) forall S, T
+      cast(source, PrimitiveArray(T).default_data_type, pool, strict, truncate: true).as(PrimitiveArray(T))
+    end
+
+    # `cast_numeric` of numbers that are what they are stored as.
+    private def cast_plain(
+      source : PrimitiveArray(S),
+      target : T.class,
+      pool : MemoryPool,
+      strict : Bool,
     ) : PrimitiveArray(T) forall S, T
       len = source.length
       out_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
@@ -252,6 +274,8 @@ module Arrow
         out_buf.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(source)
     end
 
     @[AlwaysInline]

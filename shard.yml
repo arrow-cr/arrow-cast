@@ -1,14 +1,17 @@
 name: arrow-cast
-version: 1.0.0
+version: 1.0.1
 authors:
   - Stephen Belanger
 
 description: |
-  Strict and non-strict vectorized Apache Arrow numeric cast kernels for Crystal.
+  Strict and non-strict Apache Arrow cast kernels between all types for Crystal.
 
 dependencies:
   arrow-array:
     github: arrow-cr/arrow-array
+    version: ~> 1.0.0
+  arrow-select:
+    github: arrow-cr/arrow-select
     version: ~> 1.0.0
 
 homepage: https://github.com/arrow-cr/arrow-cast

@@ -1,6 +1,10 @@
 require "spec"
 require "../src/arrow-cast"
 
+# arrow-file defines this module, which hides `::File` inside of `Arrow`.
+module Arrow::File
+end
+
 def with_checked_pool(limit_bytes : Int64? = nil, &block : Arrow::MemoryPool ->)
   pool = Arrow::MemoryPool.new(limit_bytes: limit_bytes)
   begin
